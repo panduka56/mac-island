@@ -66,6 +66,7 @@ final class HandyVoiceAdapter {
     private var lastSeenRowID: Int64?
     private var fileWatchers: [DispatchSourceFileSystemObject] = []
     private var timeoutWork: DispatchWorkItem?
+    private var micReleaseWork: DispatchWorkItem?
 
     private var databasePath: String {
         Self.supportDirectory.appendingPathComponent("history.db").path
@@ -136,11 +137,27 @@ final class HandyVoiceAdapter {
         guard running != wasRunningInput else { return }
         wasRunningInput = running
 
+        micReleaseWork?.cancel()
+        micReleaseWork = nil
         if running {
+            // The mic coming back within the debounce is the same dictation.
+            if case .listening = phase { return }
             beginListening()
         } else if case .listening = phase {
-            beginTranscribing()
+            scheduleMicRelease()
         }
+    }
+
+    /// CoreAudio streams can flicker, so only treat the mic as released once it stays off.
+    private func scheduleMicRelease() {
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, case .listening = self.phase, !self.wasRunningInput else { return }
+                self.beginTranscribing()
+            }
+        }
+        micReleaseWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
     }
 
     private func beginListening() {
@@ -194,6 +211,8 @@ final class HandyVoiceAdapter {
     private func reset() {
         timeoutWork?.cancel()
         timeoutWork = nil
+        micReleaseWork?.cancel()
+        micReleaseWork = nil
         stopWatchingHistory()
         phase = .idle
     }

@@ -15,6 +15,12 @@ final class MacIslandCoordinator: ObservableObject {
         let state: MacIslandAttributes.ContentState?   // nil ends the activity
         var alertTitle: String?
         var alertBody: String?
+        var endImmediately = false                   // user asked, so skip the close animation
+    }
+
+    private struct ExternalMark {
+        let updatedAt: Double
+        let content: String
     }
 
     @Published var statusLine: String = "Idle"
@@ -25,7 +31,7 @@ final class MacIslandCoordinator: ObservableObject {
         didSet {
             UserDefaults.standard.set(handyEnabled, forKey: Defaults.handy)
             applyHandySetting()
-            refresh(allowAlert: false)
+            refresh(allowAlert: false, userInitiated: true)
         }
     }
 
@@ -39,7 +45,7 @@ final class MacIslandCoordinator: ObservableObject {
             recentFailedByThread.removeAll()
             t3Primed = false
             watchT3()
-            refresh(allowAlert: true)
+            refresh(allowAlert: true, userInitiated: true)
         }
     }
 
@@ -53,7 +59,8 @@ final class MacIslandCoordinator: ObservableObject {
     private var t3Primed = false
     private var recentDoneByThread: [String: Date] = [:]
     private var recentFailedByThread: [String: Date] = [:]
-    private var seenExternalTimestamps: [String: Double] = [:]
+    private var seenExternal: [String: ExternalMark] = [:]
+    private var panelRetryAfter = Date.distantPast
     private var runningCountdowns: Set<String> = []
 
     private var watchedPaths: Set<String> = []
@@ -79,7 +86,8 @@ final class MacIslandCoordinator: ObservableObject {
         let defaults = UserDefaults.standard
         let t3Database = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".t3/userdata/statev2.sqlite").path
-        handyEnabled = defaults.object(forKey: Defaults.handy) as? Bool ?? HandyVoiceAdapter.isAvailable
+        // Opt-in only: Handy draws its own overlay.
+        handyEnabled = defaults.object(forKey: Defaults.handy) as? Bool ?? false
         t3Enabled = defaults.object(forKey: Defaults.t3) as? Bool ?? FileManager.default.fileExists(atPath: t3Database)
     }
 
@@ -105,7 +113,8 @@ final class MacIslandCoordinator: ObservableObject {
         externalReader.ensureDirectory()
         writeLog("MacIslandCoordinator.start(); areActivitiesEnabled=\(ActivityAuthorizationInfo().areActivitiesEnabled)")
         voice.onChange = { [weak self] in
-            self?.refresh(allowAlert: false)
+            // Voice cards never alert, but a source change picked up here still should.
+            self?.refresh(allowAlert: true)
         }
         applyHandySetting()
         refresh(allowAlert: false)
@@ -176,7 +185,7 @@ final class MacIslandCoordinator: ObservableObject {
             }
         }
         debounceWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
 
     // MARK: Actions
@@ -210,6 +219,7 @@ final class MacIslandCoordinator: ObservableObject {
         )
         // Hold the sample on screen, then let the real items take over again.
         testHoldUntil = now.addingTimeInterval(20)
+        panelRetryAfter = .distantPast
         submit(IslandUpdate(state: sample, alertTitle: "Mac Island", alertBody: "Multi-source Dynamic Island ready"))
         DispatchQueue.main.asyncAfter(deadline: .now() + 20.5) { [weak self] in
             Task { @MainActor in
@@ -225,7 +235,7 @@ final class MacIslandCoordinator: ObservableObject {
         externalReader.removeAll()
         voice.dismiss()
         // Anything still running (for example a T3 thread) stays; otherwise this ends the activity.
-        refresh(allowAlert: false)
+        refresh(allowAlert: false, userInitiated: true)
     }
 
     func dismiss(itemID: String) {
@@ -234,19 +244,19 @@ final class MacIslandCoordinator: ObservableObject {
         } else if itemID.hasPrefix("ext:") {
             externalReader.remove(recordID: String(itemID.dropFirst(4)))
         }
-        refresh(allowAlert: false)
+        refresh(allowAlert: false, userInitiated: true)
     }
 
     func endAllActivitiesNow() async {
         isShuttingDown = true
         pendingUpdate = nil
         await syncTask?.value
-        await endActivities()
+        await endActivities(immediately: true)
     }
 
     // MARK: Refresh
 
-    func refresh(allowAlert: Bool) {
+    func refresh(allowAlert: Bool, userInitiated: Bool = false) {
         guard !isShuttingDown else { return }
         let now = Date()
         if let hold = testHoldUntil {
@@ -290,8 +300,11 @@ final class MacIslandCoordinator: ObservableObject {
             }
 
             for ext in external {
-                let prevTs = seenExternalTimestamps[ext.id] ?? 0
-                if ext.updatedAt > prevTs && (ext.alert == true || ext.status == "needs" || ext.status == "failed" || ext.status == "done") {
+                let previous = seenExternal[ext.id]
+                guard ext.updatedAt > previous?.updatedAt ?? 0 else { continue }
+                // A hook repeating the same card must not reopen the Island.
+                let changed = previous?.content != "\(ext.status)|\(ext.title)"
+                if ext.alert == true || (changed && ["needs", "failed", "done"].contains(ext.status)) {
                     if alertTitle == nil {
                         alertTitle = "\(ext.project) · \(ext.source)"
                         alertBody = ext.title
@@ -307,9 +320,11 @@ final class MacIslandCoordinator: ObservableObject {
             prevT3Status[t.threadId] = t.runStatus
             prevT3Pending[t.threadId] = t.pendingRequests
         }
-        for ext in external {
-            seenExternalTimestamps[ext.id] = ext.updatedAt
-        }
+        // Removed cards are forgotten, so the same card posted again later counts as new.
+        seenExternal = Dictionary(
+            external.map { ($0.id, ExternalMark(updatedAt: $0.updatedAt, content: "\($0.status)|\($0.title)")) },
+            uniquingKeysWith: { newest, _ in newest }
+        )
         initialized = true
         t3Primed = t3Enabled
 
@@ -423,7 +438,7 @@ final class MacIslandCoordinator: ObservableObject {
         guard let top = allItems.first else {
             statusLine = "Idle"
             cancelIdleEnd()
-            submit(IslandUpdate(state: nil))
+            submit(IslandUpdate(state: nil, endImmediately: userInitiated))
             return
         }
 
@@ -513,6 +528,9 @@ final class MacIslandCoordinator: ObservableObject {
             next.alertTitle = pendingUpdate?.alertTitle
             next.alertBody = pendingUpdate?.alertBody
         }
+        if next.state == nil, let pending = pendingUpdate, pending.state == nil, pending.endImmediately {
+            next.endImmediately = true
+        }
         pendingUpdate = next
         guard syncTask == nil else { return }
         syncTask = Task { @MainActor in
@@ -524,17 +542,43 @@ final class MacIslandCoordinator: ObservableObject {
         }
     }
 
-    private func endActivities() async {
+    /// Ended activities stay listed for a while, so only these can still be updated.
+    private func liveActivityIDs() -> [String] {
+        Activity<MacIslandAttributes>.activities
+            .filter { $0.activityState != .ended && $0.activityState != .dismissed }
+            .map(\.id)
+    }
+
+    /// `immediately` also removes cards still lingering from an earlier natural close.
+    private func endActivities(immediately: Bool) async {
+        let live = Set(liveActivityIDs())
         for activity in Activity<MacIslandAttributes>.activities {
-            await activity.end(nil, dismissalPolicy: .immediate)
+            if immediately {
+                await activity.end(nil, dismissalPolicy: .immediate)
+            } else if live.contains(activity.id) {
+                // Read the id first: Activity is not Sendable, so leave it alone after the await.
+                let id = activity.id
+                await activity.end(nil, dismissalPolicy: .default)
+                writeLog("Ended activity \(id) with the system close animation")
+            }
         }
         lastState = nil
         isActivityActive = false
     }
 
+    private func updateActivity(
+        id: String,
+        _ content: ActivityContent<MacIslandAttributes.ContentState>,
+        alert: AlertConfiguration?
+    ) async {
+        for activity in Activity<MacIslandAttributes>.activities where activity.id == id {
+            await activity.update(content, alertConfiguration: alert)
+        }
+    }
+
     private func apply(_ update: IslandUpdate) async {
         guard let state = update.state else {
-            await endActivities()
+            await endActivities(immediately: update.endImmediately)
             return
         }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else {
@@ -542,13 +586,14 @@ final class MacIslandCoordinator: ObservableObject {
             return
         }
 
-        let active = Activity<MacIslandAttributes>.activities
+        let live = liveActivityIDs()
         var comparable = state
         comparable.updatedAt = .distantPast
-        // Skip identical refreshes, but renew well before the content goes stale.
-        if !active.isEmpty && update.alertTitle == nil && comparable == lastState
-            && Date().timeIntervalSince(lastSentAt) < 1800 {
-            return
+        if update.alertTitle == nil && comparable == lastState {
+            // Removed by the user or macOS: do not pop it back up with nothing new to say.
+            if live.isEmpty { return }
+            // Skip identical refreshes, but renew well before the content goes stale.
+            if Date().timeIntervalSince(lastSentAt) < 1800 { return }
         }
 
         let content = ActivityContent(state: state, staleDate: Date().addingTimeInterval(3600))
@@ -556,26 +601,32 @@ final class MacIslandCoordinator: ObservableObject {
             AlertConfiguration(
                 title: LocalizedStringResource(stringLiteral: title),
                 body: LocalizedStringResource(stringLiteral: body),
-                sound: .default
+                // The alert is only for the visual expansion. build.sh generates this silent file.
+                sound: .named("Silence.wav")
             )
         } else {
             nil
         }
 
-        if let existing = active.first {
-            for extra in active.dropFirst() {
-                await extra.end(nil, dismissalPolicy: .immediate)
-            }
-            await existing.update(content, alertConfiguration: alert)
-            writeLog("Updated activity \(existing.id) -> status=\(state.status) items=\(state.items.count)")
+        // Clear out duplicates and cards left over from an earlier close.
+        for activity in Activity<MacIslandAttributes>.activities where activity.id != live.first {
+            await activity.end(nil, dismissalPolicy: .immediate)
+        }
+
+        if let id = live.first {
+            await updateActivity(id: id, content, alert: alert)
+            writeLog("Updated activity \(id) -> status=\(state.status) items=\(state.items.count) alert=\(alert != nil)")
         } else {
-            do {
-                try await requestActivity(content, status: state.status)
-            } catch {
-                lastError = error.localizedDescription
+            guard let id = await requestActivity(content, status: state.status) else {
                 isActivityActive = false
-                writeLog("Activity.request FAILED: \(error)")
                 return
+            }
+            // A request cannot carry an alert, so expand it once the pill has settled.
+            if let alert {
+                try? await Task.sleep(for: .milliseconds(600))
+                if !isShuttingDown {
+                    await updateActivity(id: id, content, alert: alert)
+                }
             }
         }
         lastState = comparable
@@ -584,49 +635,72 @@ final class MacIslandCoordinator: ObservableObject {
         lastError = nil
     }
 
-    /// Tries quietly first. If macOS insists on a foreground app, activates briefly and then hands
-    /// focus back, so dictated text is still pasted into the app the user was typing in.
+    /// Tries quietly first. If macOS insists on a visible app, activates as an accessory with an
+    /// invisible panel and then hands focus back. The activation policy never changes, so there is
+    /// no Dock icon. Returns the new activity's id, or nil after logging why it failed.
     private func requestActivity(
         _ content: ActivityContent<MacIslandAttributes.ContentState>,
         status: String
-    ) async throws {
+    ) async -> String? {
         let attributes = MacIslandAttributes(hostName: Host.current().localizedName ?? "Mac")
         do {
             let created = try Activity.request(attributes: attributes, content: content, pushType: nil)
             writeLog("Created activity \(created.id) in background -> status=\(status)")
-            returnToBackground()
+            return created.id
+        } catch ActivityAuthorizationError.visibility {
+            // Back off after a failed fallback, so retries cannot keep taking focus.
+            guard Date() >= panelRetryAfter else { return nil }
+            writeLog("Background Activity.request rejected (visibility); trying invisible accessory panel")
         } catch {
-            let previous = NSWorkspace.shared.frontmostApplication
-            await ensureForegroundForRequest()
-            defer {
-                restoreFocus(to: previous)
-                returnToBackground()
-            }
+            lastError = error.localizedDescription
+            writeLog("Activity.request FAILED in background: \(error)")
+            return nil
+        }
+
+        let previous = NSWorkspace.shared.frontmostApplication
+        let panel = makeInvisiblePanel()
+        NSApp.activate(ignoringOtherApps: true)
+        panel.orderFront(nil)
+        defer {
+            panel.orderOut(nil)
+            restoreFocus(to: previous)
+        }
+        try? await Task.sleep(for: .milliseconds(80))
+        guard !isShuttingDown else { return nil }
+
+        do {
             let created = try Activity.request(attributes: attributes, content: content, pushType: nil)
-            writeLog("Created activity \(created.id) -> status=\(status)")
+            writeLog("Created activity \(created.id) via invisible accessory panel -> status=\(status)")
+            return created.id
+        } catch {
+            panelRetryAfter = Date().addingTimeInterval(60)
+            lastError = error.localizedDescription
+            writeLog("Activity.request FAILED via invisible accessory panel (appActive=\(NSApp.isActive), "
+                + "a .regular app may be required): \(error)")
+            return nil
         }
     }
 
-    private func ensureForegroundForRequest() async {
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
-        if let win = NSApp.windows.first {
-            win.makeKeyAndOrderFront(nil)
-        }
-        try? await Task.sleep(for: .milliseconds(250))
+    private func makeInvisiblePanel() -> NSPanel {
+        let panel = NSPanel(
+            contentRect: NSRect(x: -10000, y: -10000, width: 1, height: 1),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.alphaValue = 0.0
+        panel.isOpaque = false
+        panel.ignoresMouseEvents = true
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        return panel
     }
 
     private func restoreFocus(to app: NSRunningApplication?) {
         guard let app, app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
         NSApp.yieldActivation(to: app)
         _ = app.activate(from: .current, options: [])
-    }
-
-    private func returnToBackground() {
-        for win in NSApp.windows where win.title == "Mac Island" {
-            win.orderOut(nil)
-        }
-        NSApp.setActivationPolicy(.accessory)
     }
 }
 
@@ -638,6 +712,9 @@ final class MacIslandAppDelegate: NSObject, NSApplicationDelegate {
     private var isTerminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // LSUIElement already keeps us out of the Dock; this also covers unbundled launches.
+        NSApp.setActivationPolicy(.accessory)
+
         // Handle graceful SIGTERM (e.g. during rebuilds/updates) by ending Live Activities
         // before exiting so macOS never leaves an orphaned spinning pill.
         signal(SIGTERM, SIG_IGN)
@@ -766,19 +843,6 @@ struct MacIslandApp: App {
     @NSApplicationDelegateAdaptor(MacIslandAppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        Window("Mac Island", id: "bootstrap") {
-            VStack(spacing: 8) {
-                Image(systemName: "sparkles")
-                    .font(.title2)
-                Text(appDelegate.coordinator.statusLine)
-                    .font(.caption)
-            }
-            .frame(width: 240, height: 90)
-        }
-        .windowResizability(.contentSize)
-        // macisland:// links go to the app delegate without opening this window.
-        .handlesExternalEvents(matching: [])
-
         MenuBarExtra {
             MacIslandMenuContent(coordinator: appDelegate.coordinator)
         } label: {

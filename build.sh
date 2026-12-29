@@ -5,6 +5,11 @@ ROOT="${0:A:h}"
 cd "$ROOT"
 
 echo "=== 1. Generating Xcode project ==="
+# Live Activity alerts need a sound and ActivityKit has no silent one. Must exist before xcodegen
+# runs so that it is bundled with the app.
+python3 -I -c 'import sys, wave
+with wave.open(sys.argv[1], "wb") as w:
+    w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000); w.writeframes(bytes(1600))' "$ROOT/App/Silence.wav"
 xcodegen generate >/dev/null
 
 echo "=== 2. Building MacIsland.app (macOS 27.3 SDK) ==="

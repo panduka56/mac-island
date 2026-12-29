@@ -6,7 +6,7 @@ Mac Island is a small native menu bar app for macOS 27.3 and later. It uses Appl
 
 ## What it does
 
-**Voice, with [Handy](https://handy.computer).** When you start dictating, the Island shows that it is listening and counts the seconds. It then shows that it is transcribing, and finally holds a snippet of the text for a few seconds (open the Island to read it). Mac Island asks CoreAudio whether Handy is using the microphone, so it never records audio itself and needs no microphone permission. It reads Handy's history database strictly read-only.
+**Voice, with [Handy](https://handy.computer) (optional).** Turn on **Handy Voice Island** in the menu bar; it is off by default so it stays out of the way of Handy's own overlay. When you start dictating, the Island shows that it is listening and counts the seconds. It then shows that it is transcribing, and finally holds a snippet of the text for a few seconds (open the Island to read it). Mac Island asks CoreAudio whether Handy is using the microphone, so it never records audio itself and needs no microphone permission. It reads Handy's history database strictly read-only.
 
 **Any command.** Put `mac-island run --` in front of a build or a deploy. You get a live stopwatch while it works, then a finished or failed card with the duration.
 
@@ -16,7 +16,9 @@ Mac Island is a small native menu bar app for macOS 27.3 and later. It uses Appl
 
 **T3 Code, if you use it.** An optional watcher shows running, waiting and finished threads.
 
-Handy and T3 Code can each be switched off from the menu bar.
+Handy and T3 Code each have a switch in the menu bar. Mac Island runs purely in the menu bar, with no Dock icon and no window.
+
+The Island stays quiet while work ticks along. It expands, silently, only when something needs you, finishes or fails, or when a card asks for it with `--alert`.
 
 ## Install
 
@@ -113,7 +115,7 @@ You can also write a file into `~/.mac-island/sources/`. Write to a temporary fi
 
 ## Privacy
 
-Everything stays on your Mac. Cards, including dictated snippets, are visible to anyone who can see your screen. Turn off **Handy Voice Island** in the menu bar if you dictate sensitive text.
+Everything stays on your Mac. Cards, including dictated snippets, are visible to anyone who can see your screen. Leave **Handy Voice Island** off if you dictate sensitive text.
 
 ## Licence
 

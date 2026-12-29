@@ -25,6 +25,21 @@ private func rounded(_ size: CGFloat, _ weight: Font.Weight) -> Font {
     .system(size: size, weight: weight, design: .rounded)
 }
 
+// MARK: - Motion
+
+private extension View {
+    /// One easing for everything that changes with the state, so the Island moves as a whole.
+    func islandMotion(_ state: MacIslandAttributes.ContentState) -> some View {
+        animation(.smooth(duration: 0.45), value: state.status)
+            .animation(.smooth(duration: 0.45), value: state.items.map(\.id))
+    }
+
+    /// Cards fade and grow in rather than snapping into place.
+    func cardTransition() -> some View {
+        transition(.opacity.combined(with: .scale(scale: 0.96)))
+    }
+}
+
 // MARK: - Status tone
 
 private struct IslandTone {
@@ -141,6 +156,7 @@ private struct Stopwatch: View {
     var body: some View {
         FixedTimer(template: template) {
             Text(since, style: .timer)
+                .contentTransition(.numericText())
         }
     }
 }
@@ -155,6 +171,7 @@ private struct Countdown: View {
 
         FixedTimer(template: end.timeIntervalSince(start) >= 3600 ? "0:00:00" : "00:00") {
             Text(timerInterval: start...end, countsDown: true)
+                .contentTransition(.numericText(countsDown: true))
         }
     }
 }
@@ -185,12 +202,14 @@ private struct ProgressRingView: View {
                 Text("\(Int((value * 100).rounded()))%")
                     .font(rounded(size * 0.25, .bold).monospacedDigit())
                     .foregroundStyle(.white)
+                    .contentTransition(.numericText())
             } else {
                 Circle()
                     .fill(tone.accent)
                     .frame(width: size * 0.22, height: size * 0.22)
             }
         }
+        .animation(.smooth(duration: 0.5), value: progress)
         .padding(width / 2)
         .frame(width: size, height: size)
     }
@@ -209,6 +228,7 @@ private struct ProgressTrack: View {
                     .frame(width: proxy.size.width * min(max(progress, 0), 1))
             }
         }
+        .animation(.smooth(duration: 0.5), value: progress)
         .frame(height: 5)
     }
 }
@@ -226,6 +246,7 @@ private struct IconTile: View {
         let shape = RoundedRectangle(cornerRadius: size * 0.32, style: .continuous)
 
         Image(systemName: visual.symbol)
+            .contentTransition(.symbolEffect(.replace))
             .font(.system(size: symbolSize, weight: .bold))
             .foregroundStyle(.white)
             .shadow(color: .black.opacity(0.28), radius: 1, y: 1)
@@ -238,6 +259,7 @@ private struct IconTile: View {
             .shadow(color: visual.start.opacity(0.55), radius: 7)
             .overlay(alignment: .bottomTrailing) {
                 Image(systemName: tone.symbol)
+                    .contentTransition(.symbolEffect(.replace))
                     .font(.system(size: size * 0.2, weight: .bold))
                     .foregroundStyle(.black.opacity(0.8))
                     .frame(width: size * 0.4, height: size * 0.4)
@@ -410,6 +432,7 @@ private struct VoiceCard: View {
 
         HStack(spacing: 14) {
             Image(systemName: listening ? "mic.fill" : "sparkles")
+                .contentTransition(.symbolEffect(.replace))
                 .font(.system(size: 23, weight: .bold))
                 .foregroundStyle(.black.opacity(0.8))
                 .frame(width: 52, height: 52)
@@ -540,7 +563,9 @@ private struct SummaryPills: View {
 
         return HStack(spacing: 4) {
             Image(systemName: symbol)
+                .contentTransition(.symbolEffect(.replace))
             Text(text)
+                .contentTransition(.numericText())
         }
         .font(rounded(12, .bold))
         .foregroundStyle(color)
@@ -576,15 +601,19 @@ private struct IslandBoard: View {
         VStack(alignment: .leading, spacing: 10) {
             if let voiceItem {
                 VoiceCard(item: voiceItem)
+                    .cardTransition()
             } else {
                 header
             }
 
             if voiceItem == nil, rows.count == 1, let item = rows.first {
                 HeroCard(item: item)
+                    .id(item.id)
+                    .cardTransition()
             } else {
                 ForEach(rows) { item in
                     StackCard(item: item)
+                        .cardTransition()
                 }
             }
 
@@ -592,9 +621,11 @@ private struct IslandBoard: View {
                 Text("+\(hidden) more on the go")
                     .font(rounded(12, .semibold))
                     .foregroundStyle(.white.opacity(0.65))
+                    .contentTransition(.numericText())
                     .frame(maxWidth: .infinity)
             }
         }
+        .islandMotion(state)
     }
 
     private var header: some View {
@@ -637,6 +668,7 @@ private struct LeadingBadge: View {
         let shape = RoundedRectangle(cornerRadius: size * 0.34, style: .continuous)
 
         Image(systemName: tone.symbol)
+            .contentTransition(.symbolEffect(.replace))
             .font(.system(size: size * 0.5, weight: .bold))
             .foregroundStyle(.black.opacity(0.8))
             .frame(width: size, height: size)
@@ -656,6 +688,7 @@ private struct TrailingCount: View {
 
         if isVoice(state.status) || state.status == "focus" {
             Image(systemName: state.status == "focus" ? "timer" : "mic.fill")
+                .contentTransition(.symbolEffect(.replace))
                 .font(.system(size: 14, weight: .bold))
                 .foregroundStyle(IslandTone.forStatus(state.status).accent)
                 .frame(width: 30, height: 30)
@@ -670,6 +703,7 @@ private struct TrailingCount: View {
                 Text(summary.status == "working" ? "\(max(total, 1))" : summary.text)
                     .font(rounded(14, .bold).monospacedDigit())
                     .foregroundStyle(tone.accent)
+                    .contentTransition(.numericText())
             }
             .fixedSize()
             .padding(.horizontal, 10)
@@ -689,6 +723,7 @@ private struct CompactLeading: View {
             LeadingBadge(tone: tone, size: 24)
         } else {
             Image(systemName: tone.symbol)
+                .contentTransition(.symbolEffect(.replace))
                 .font(.system(size: 13, weight: .bold))
                 .foregroundStyle(tone.accent)
                 .frame(width: 22, height: 22)
@@ -726,6 +761,7 @@ private struct CompactTrailing: View {
             Text(summary.text)
                 .font(rounded(14, .bold).monospacedDigit())
                 .foregroundStyle(summaryTone.accent)
+                .contentTransition(.numericText())
                 .padding(.horizontal, 8)
                 .padding(.vertical, 2)
                 .background(summaryTone.accent.opacity(0.22), in: Capsule())
@@ -751,10 +787,12 @@ struct MacIslandLiveActivity: Widget {
                 // Icon and badge only beside the webcam, so no text can be clipped by it.
                 DynamicIslandExpandedRegion(.leading) {
                     LeadingBadge(tone: tone)
+                        .islandMotion(state)
                         .padding(.leading, 4)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     TrailingCount(state: state)
+                        .islandMotion(state)
                         .padding(.trailing, 4)
                 }
                 // Everything readable sits below the webcam cutout.
@@ -765,12 +803,16 @@ struct MacIslandLiveActivity: Widget {
                 }
             } compactLeading: {
                 CompactLeading(tone: tone, status: state.status)
+                    .islandMotion(state)
             } compactTrailing: {
                 CompactTrailing(state: state)
+                    .islandMotion(state)
             } minimal: {
                 Image(systemName: tone.symbol)
+                    .contentTransition(.symbolEffect(.replace))
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(tone.accent)
+                    .islandMotion(state)
             }
             .contentMargins(.all, 14, for: .expanded)
             .widgetURL(routerURL(for: state.primaryURL))
