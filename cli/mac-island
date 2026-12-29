@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Push live tasks, timers and alerts from any tool into the Dynamic Island via MacIsland.app.
+
+Examples:
+    mac-island run --project "Website" -- npm run build
+    mac-island focus 25 --title "Write the release notes"
+    mac-island push --source deploy --project "Website" --title "Deploying" --progress 40
+    mac-island clear --source deploy
+    mac-island list
+"""
+import argparse
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SOURCES_DIR = Path.home() / ".mac-island/sources"
+VALID_STATUSES = ("working", "needs", "done", "failed", "focus")
+COLORS = ("mint", "aqua", "sky", "indigo", "lavender", "pink", "rose", "coral", "peach", "amber", "gold")
+
+
+def safe_slug(value: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", value.strip()).strip("-")
+    return slug[:64] or "item"
+
+
+def write_record(record: dict) -> Path:
+    """Atomically write one card. Permissions are set per file so `run` keeps your umask."""
+    SOURCES_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = SOURCES_DIR / f"{record['id']}.json"
+    tmp = SOURCES_DIR / f"{record['id']}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(record, handle, ensure_ascii=False)
+    tmp.replace(target)
+    return target
+
+
+def read_record(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def cmd_push(args: argparse.Namespace) -> int:
+    now = time.time()
+    item_id = safe_slug(args.id or f"{args.source}-{args.project}")
+    status = args.status or ("focus" if args.countdown else "working")
+    previous = read_record(SOURCES_DIR / f"{item_id}.json")
+    # Updating a running card must not restart its stopwatch.
+    started = previous.get("startedAt") if previous.get("status") == status else None
+    ttl = args.ttl or (args.countdown + 60 if args.countdown else 0)
+    record = {
+        "id": item_id,
+        "source": args.source,
+        "status": status,
+        "project": args.project,
+        "title": args.title,
+        "subtitle": args.subtitle,
+        "url": args.url,
+        "updatedAt": now,
+        "startedAt": now if args.countdown else (started or now),
+        "expiresAt": (now + ttl) if ttl > 0 else None,
+        "alert": args.alert,
+        "icon": args.icon,
+        "color": args.color,
+        "progress": None if args.progress is None else min(max(args.progress, 0), 100) / 100,
+        "countdownEnd": (now + args.countdown) if args.countdown else None,
+    }
+    target = write_record(record)
+    print(f"pushed {item_id} ({status}) -> {target.name}")
+    return 0
+
+
+def default_title(command: list) -> str:
+    """Program and subcommand only, because arguments often carry tokens and passwords."""
+    words = [os.path.basename(command[0])]
+    if len(command) > 1 and re.fullmatch(r"[a-z][a-z:_-]{0,15}", command[1]):
+        words.append(command[1])
+    return " ".join(words)
+
+
+def format_duration(seconds: float) -> str:
+    minutes, secs = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m"
+    return f"{minutes}m {secs:02d}s" if minutes else f"{secs}s"
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if not command:
+        print("mac-island run: give a command after --", file=sys.stderr)
+        return 2
+
+    started = time.time()
+    record = {
+        "id": f"run-{os.getpid()}-{int(started)}",
+        "source": args.source,
+        "status": "working",
+        "project": args.project or Path.cwd().name or "Terminal",
+        "title": args.title or default_title(command),
+        "subtitle": "Running",
+        "url": "",
+        "updatedAt": started,
+        "startedAt": started,
+        "expiresAt": None,
+        "alert": False,
+        "icon": args.icon,
+        "color": args.color,
+    }
+
+    def publish() -> None:
+        # The card is a nicety and must never break the wrapped command.
+        try:
+            write_record(record)
+        except OSError as error:
+            print(f"mac-island: could not update card ({error})", file=sys.stderr)
+
+    child = None
+
+    def forward(signum, _frame):
+        if child is not None:
+            child.send_signal(signum)
+
+    # Ctrl-C already reaches the child through the terminal; stay alive to record the result.
+    signal.signal(signal.SIGINT, lambda *_: None)
+    signal.signal(signal.SIGTERM, forward)
+    signal.signal(signal.SIGHUP, forward)
+
+    publish()
+    try:
+        child = subprocess.Popen(command)
+        code = child.wait()
+        if code < 0:
+            code = 128 - code
+    except FileNotFoundError:
+        print(f"mac-island: command not found: {command[0]}", file=sys.stderr)
+        code = 127
+    except OSError as error:
+        print(f"mac-island: cannot run {command[0]}: {error}", file=sys.stderr)
+        code = 126
+
+    finished = time.time()
+    duration = format_duration(finished - started)
+    record.update(
+        status="done" if code == 0 else "failed",
+        subtitle=f"Finished in {duration}" if code == 0 else f"Exit {code} after {duration}",
+        updatedAt=finished,
+        expiresAt=finished + 30,
+    )
+    publish()
+    return code
+
+
+def cmd_focus(args: argparse.Namespace) -> int:
+    if args.minutes <= 0:
+        print("mac-island focus: minutes must be greater than zero", file=sys.stderr)
+        return 2
+    now = time.time()
+    end = now + args.minutes * 60
+    write_record({
+        "id": "focus",
+        "source": "focus",
+        "status": "focus",
+        "project": "Focus",
+        "title": args.title,
+        "subtitle": f"{args.minutes:g} minute session",
+        "url": "",
+        "updatedAt": now,
+        "startedAt": now,
+        "expiresAt": end + 60,
+        "alert": False,
+        "icon": "timer",
+        "color": "indigo",
+        "countdownEnd": end,
+    })
+    print(f"focus started for {args.minutes:g} minute(s)")
+    return 0
+
+
+def cmd_clear(args: argparse.Namespace) -> int:
+    if not SOURCES_DIR.is_dir():
+        return 0
+    everything = args.all or not (args.id or args.source)
+    removed = 0
+    for f in list(SOURCES_DIR.glob("*.json")):
+        matches = (
+            everything
+            or (args.id and f.stem == safe_slug(args.id))
+            or (args.source and str(read_record(f).get("source", "")).lower() == args.source.lower())
+        )
+        if matches:
+            f.unlink(missing_ok=True)
+            removed += 1
+    print(f"cleared {removed} item(s)")
+    return 0
+
+
+def cmd_list(_args: argparse.Namespace) -> int:
+    now = time.time()
+    rows = []
+    for f in sorted(SOURCES_DIR.glob("*.json")):
+        d = read_record(f)
+        expires = d.get("expiresAt")
+        if d and not (expires and expires < now):
+            rows.append(d)
+    if not rows:
+        print("(no active external items)")
+        return 0
+    for d in rows:
+        print(f"[{d.get('status')}] {d.get('source')} · {d.get('project')}: {d.get('title')} (id={d.get('id')})")
+    return 0
+
+
+def add_style_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--icon", default="", help="SF Symbol name, e.g. hammer.fill")
+    parser.add_argument("--color", default="", choices=("",) + COLORS, metavar="COLOR", help=", ".join(COLORS))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="mac-island", description="Push live cards to the Dynamic Island.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("push", help="Push or update a card")
+    p.add_argument("--id", help="Unique item ID (defaults to <source>-<project>)")
+    p.add_argument("--source", required=True, help="Tool name, e.g. claude, codex, deploy, render")
+    p.add_argument("--status", choices=VALID_STATUSES, help="Default: working, or focus with --countdown")
+    p.add_argument("--project", required=True, help="Project label")
+    p.add_argument("--title", required=True, help="Headline shown in the card")
+    p.add_argument("--subtitle", default="", help="Short status detail")
+    p.add_argument("--url", default="", help="Deep link for the Open button")
+    p.add_argument("--ttl", type=int, default=0, help="Expire after N seconds (0 = until cleared)")
+    p.add_argument("--alert", action="store_true", help="Pop an alert expansion on update")
+    p.add_argument("--progress", type=float, help="Percentage, 0 to 100")
+    p.add_argument("--countdown", type=int, default=0, help="Count down from N seconds")
+    add_style_options(p)
+    p.set_defaults(func=cmd_push)
+
+    r = sub.add_parser("run", help="Run a command and show it as a live card")
+    r.add_argument("--project", help="Project label (default: current folder name)")
+    r.add_argument("--source", default="run", help="Tool name")
+    r.add_argument("--title", help="Headline (default: program and subcommand, never full arguments)")
+    add_style_options(r)
+    r.add_argument("command", nargs=argparse.REMAINDER, help="-- followed by the command")
+    r.set_defaults(func=cmd_run)
+
+    f = sub.add_parser("focus", help="Start a focus countdown")
+    f.add_argument("minutes", type=float)
+    f.add_argument("--title", default="Deep focus", help="What you are working on")
+    f.set_defaults(func=cmd_focus)
+
+    c = sub.add_parser("clear", help="Remove cards (all of them when no filter is given)")
+    c.add_argument("--id", help="Clear one item by ID")
+    c.add_argument("--source", help="Clear all items from a source")
+    c.add_argument("--all", action="store_true", help="Clear all external items")
+    c.set_defaults(func=cmd_clear)
+
+    l = sub.add_parser("list", help="List active external items")
+    l.set_defaults(func=cmd_list)
+
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
